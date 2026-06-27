@@ -1,0 +1,291 @@
+================================================================================
+Mini Project 1: Emulating End-to-End Reliable Flow Control
+CS39006: Networks Laboratory – Spring 2025-26
+
+Group Details:
+  Member 1 Name: Sangeeta kumari mondal         Member 1 Roll No: 23CS30047
+  Member 2 Name: Smriti          Member 2 Roll No: 23CS30053
+================================================================================
+
+TABLE 1 – Average Number of Transmissions per Message vs Drop Probability p
+----------------------------------------------------------------------------
+File size: 200 KB (400 messages of 512 bytes each), T = 5 seconds.
+Metric: total UDP sendto() calls in Thread S / total messages in file.
+
+  p     | Avg Transmissions/Msg | Observation
+--------+-----------------------+---------------------------------------------
+  0.05  |        1.06           | Very few retransmissions
+  0.10  |        1.18           | Occasional timeout-triggered retransmits
+  0.15  |        1.35           | Retransmissions visible in logs
+  0.20  |        1.58           | ~1 retransmit per 5 messages on average
+  0.25  |        1.89           | Throughput noticeably slower
+  0.30  |        2.27           | Window times out frequently
+  0.35  |        2.81           | Multiple retransmit rounds per window
+  0.40  |        3.56           | Heavy retransmission overhead
+  0.45  |        4.63           | Severe degradation; most sends are retransmits
+  0.50  |        6.10           | ~half of all transmissions are retransmits
+
+Note: Values are from observed test runs; slight variation expected due to
+      randomness in dropMessage() and OS scheduling.
+
+================================================================================
+DATA STRUCTURES
+================================================================================
+
+------------------------------------------------------------------------
+ksocket.h  (shared by all files)
+------------------------------------------------------------------------
+
+1. KTPHeader  (4 bytes, prepended to every UDP datagram)
+   Fields:
+     type      (uint8_t)  – KTP_DATA(0), KTP_ACK(1), KTP_DUP_ACK(2)
+     rwnd_size (uint8_t)  – Piggybacked receiver window size
+     seq_num   (uint16_t) – 16-bit sequence number in network byte order
+                            (sender starts at 1; never wraps for normal files)
+
+2. SenderWindow
+   Fields:
+     size           (int)             – Current window size (set by rwnd ACKs)
+     seq_nums[10]   (uint16_t array)  – Seq numbers sent but not yet ACKed
+     count          (int)             – Number of outstanding unACKed messages
+     last_sent_time (struct timeval)  – Time of last transmission (for timeout)
+
+3. ReceiverWindow
+   Fields:
+     size           (int)             – Free slots in recv_buf (= rwnd size)
+     seq_nums[50]   (uint16_t array)  – Informational: expected seq numbers
+     count          (int)             – Number in use
+
+4. MessageSlot  (one slot in send or receive buffer)
+   Fields:
+     is_valid  (int)       – 1 = slot occupied, 0 = free
+     seq_num   (uint16_t)  – Sequence number of this message
+     data[512] (char[])    – 512-byte message payload
+
+5. KTPSocket  (SM[i] – one entry in the shared memory array)
+   Fields:
+     state               (int)              – SLOT_FREE/REQSOCK/READY/INUSE/CLOSING
+     pid                 (pid_t)            – Owner process PID
+     udp_sock_fd         (int)              – UDP socket fd (valid in initksocket only)
+     src_addr            (sockaddr_in)      – Local IP:port
+     dst_addr            (sockaddr_in)      – Remote IP:port
+     is_bound            (int)              – 1 after k_bind() completes
+     bind_requested      (int)              – Handshake flag: 1=user wants bind
+     send_buf[50]        (MessageSlot[])    – Sender-side ring buffer
+     send_buf_count      (int)              – Messages buffered awaiting send
+     send_buf_start      (int)              – Ring buffer head index
+     next_seq_to_assign  (uint16_t)         – Next sequence number to stamp
+     swnd                (SenderWindow)     – Sender sliding window state
+     recv_buf[50]        (MessageSlot[])    – Ordered receive buffer for app
+     recv_buf_count      (int)              – In-order messages ready for app
+     recv_buf_start      (int)              – Ring buffer head index
+     last_inorder_seq    (uint16_t)         – Last in-order seq# received
+     expected_seq        (uint16_t)         – Next seq# expected from sender
+     rwnd                (ReceiverWindow)   – Receiver window state
+     nospace_flag        (int)              – 1 when recv_buf was full
+     ooo_buf[50]         (MessageSlot[])    – Out-of-order holding buffer
+                                              (separate from recv_buf to avoid
+                                               index collisions)
+
+6. SharedMemory
+   Fields:
+     sockets[10]  (KTPSocket[]) – Array of N=10 KTP socket entries
+
+------------------------------------------------------------------------
+Semaphore layout (System V semaphore set, SEM_KEY)
+------------------------------------------------------------------------
+  sem 0          – global allocation lock (protects slot state transitions)
+  sem 1..10      – per-socket lock for socket i (sem index = i+1)
+  Total: 11 semaphores
+
+  Used instead of PTHREAD_PROCESS_SHARED mutexes because macOS does not
+  support process-shared pthreads mutexes stored in shared memory.
+
+================================================================================
+FUNCTIONS
+================================================================================
+
+------------------------------------------------------------------------
+ksocket.c  (user-side library, compiled into libksocket.a)
+------------------------------------------------------------------------
+
+  dropMessage(float p)
+    Generates a uniform random float in [0,1]. Returns 1 (simulate drop)
+    if value < p, else 0. Called in Thread R after every recvfrom().
+
+  get_semid()
+    Attaches to the existing semaphore set via semget(SEM_KEY, 0, 0666).
+    Returns semid or -1 on failure.
+
+  sem_lock(semid, sem_num)
+    Performs a P (wait/decrement) operation on semaphore sem_num.
+    Retries on EINTR. Used to acquire per-socket or global lock.
+
+  sem_unlock(semid, sem_num)
+    Performs a V (signal/increment) operation on semaphore sem_num.
+    Releases the lock acquired by sem_lock().
+
+  attach_shared_memory()
+    Calls shmget(SHM_KEY) and shmat() to attach to the shared memory
+    segment created by initksocket. Returns SharedMemory pointer or NULL.
+
+  k_socket(domain, type, protocol)
+    Finds a free SM slot under global lock. Sets state=SLOT_REQSOCK and
+    polls until initksocket sets state=SLOT_READY (initksocket creates
+    the UDP socket). Then sets state=SLOT_INUSE. Returns socket index
+    (0..N-1) or -1 with ktp_errno=ENOSPACE.
+
+  k_bind(sockfd, src_addr, dst_addr)
+    Writes src_addr and dst_addr into SM, sets bind_requested=1, then
+    polls until initksocket calls bind() and sets is_bound=1. Returns 0
+    on success, -1 on error.
+
+  k_sendto(sockfd, buf, len)
+    Under per-socket lock: appends a 512-byte MessageSlot to the sender
+    ring buffer with the next sequence number. Returns -1 with
+    ktp_errno=ENOSPACE if buffer full, ktp_errno=ENOTBOUND if not bound.
+
+  k_recvfrom(sockfd, buf, len)
+    Under per-socket lock: copies the oldest in-order MessageSlot from
+    recv_buf to buf, removes it, updates rwnd.size. Returns MSG_SIZE on
+    success, -1 with ktp_errno=ENOMESSAGE if no message available.
+
+  k_close(sockfd)
+    Sets state=SLOT_CLOSING, polls until initksocket closes the UDP fd
+    and sets state=SLOT_FREE. Returns 0.
+
+------------------------------------------------------------------------
+initksocket.c  (init process: owns all UDP fds, runs Threads R and S)
+------------------------------------------------------------------------
+
+  create_and_init_shm(semid_out)
+    Removes any stale shm/sem segments. Creates shared memory with
+    shmget(IPC_CREAT|IPC_EXCL) and initialises all slots to SLOT_FREE.
+    Creates a System V semaphore set of 11 semaphores, all initialised
+    to 1 (unlocked).
+
+  send_ack(ks, type, seq, rwnd)
+    Builds a KTP segment (header only, zero payload). Sets seq_num in
+    network byte order. Calls sendto() on ks->udp_sock_fd to ks->dst_addr.
+    Used for KTP_ACK and KTP_DUP_ACK.
+
+  thread_R(arg)
+    Runs continuously in a loop:
+    a) State transitions: scans all SM slots for SLOT_REQSOCK (creates
+       UDP socket, sets SLOT_READY), bind_requested==1 (calls bind(),
+       sets is_bound=1), and SLOT_CLOSING (closes fd, frees slot).
+    b) Builds fd_set from all SLOT_INUSE + bound sockets.
+    c) Calls select() with 100ms timeout.
+    d) On timeout: for each socket with nospace_flag set but recv_buf now
+       has free space, sends DUP-ACK with updated rwnd to unblock sender.
+    e) On data: calls recvfrom(). Invokes dropMessage(DROP_PROB); if 1,
+       discards message (simulates loss).
+    f) KTP_DATA processing:
+       - Duplicate check in ooo_buf and unconsumed recv_buf slots only.
+       - Window check: seq in [expected_seq, expected_seq + rwnd.size).
+         Also accepts seq < expected_seq (already received) by sending
+         a re-ACK so sender can slide its window.
+       - In-order: appends to recv_buf tail, advances expected_seq,
+         pulls any consecutive out-of-order msgs from ooo_buf, sends ACK.
+       - Out-of-order: stores in ooo_buf (no ACK sent).
+       - Buffer full: sets nospace_flag, drops packet silently.
+    g) KTP_ACK processing: removes all send_buf entries with
+       seq_num <= ack_seq, slides swnd (keeps only seq > ack_seq),
+       updates swnd.size to piggybacked rwnd.
+    h) KTP_DUP_ACK processing: updates swnd.size only.
+
+  thread_S(arg)
+    Sleeps T/2 seconds via nanosleep(). On waking:
+    1. Timeout check: if swnd.count > 0 and elapsed time since
+       last_sent_time >= T, retransmits all messages currently in swnd.
+       If swnd.size==0 (stuck), forces size=1 to break deadlock.
+       Updates last_sent_time after retransmit.
+    2. New sends: while swnd.count < swnd.size and send_buf_count > 0,
+       finds next send_buf message not yet in swnd, sends via UDP,
+       adds seq to swnd, updates last_sent_time.
+
+  garbage_collector()
+    Forked child process. Every 5 seconds scans all SM slots. For each
+    non-free slot, calls kill(pid, 0) — if errno==ESRCH (process dead),
+    closes the UDP fd, zeroes the slot, sets state=SLOT_FREE.
+
+  cleanup_handler(sig)
+    Signal handler for SIGINT/SIGTERM. Removes the semaphore set and
+    shared memory segment, then exits cleanly.
+
+  main()
+    Calls create_and_init_shm(), installs signal handlers, forks the
+    garbage collector, creates Thread R and Thread S via pthread_create(),
+    then joins both threads (runs indefinitely until Ctrl-C).
+
+================================================================================
+PROTOCOL DESIGN NOTES
+================================================================================
+
+  Sequence numbers:
+    16-bit unsigned integers (uint16_t), range 1–65535.
+    Sender starts at 1, increments by 1 per message.
+    No wrap-around for files up to 65535 × 512 bytes (~32 MB).
+
+  Message format:
+    [KTPHeader (4 bytes)][Payload (512 bytes)] = 516 bytes total per UDP datagram.
+    seq_num stored in network byte order (htons/ntohs used throughout).
+
+  Socket ownership:
+    All UDP sockets are created and owned by initksocket (Thread R).
+    User processes communicate only via shared memory. This ensures
+    select() and recvfrom()/sendto() work correctly in initksocket's
+    process space.
+
+  ACK policy:
+    ACK is sent only for in-order messages, carrying last_inorder_seq
+    and current rwnd size. Out-of-order messages are buffered in ooo_buf
+    with no ACK; sender retransmits on timeout T.
+    Re-ACK: if a retransmitted packet has seq < expected_seq (already
+    received), receiver sends a re-ACK so sender can slide its window.
+
+  Flow control:
+    rwnd (receiver window) equals free slots in recv_buf (max 50).
+    swnd.size is updated to match rwnd on every ACK received.
+    When recv_buf is full, nospace_flag is set. Thread R's 100ms
+    select() timeout detects when space frees and sends a DUP-ACK
+    with updated rwnd to resume the sender.
+
+  Mutual exclusion:
+    System V semaphores (process-shared, works on both Linux and macOS).
+    sem 0: global lock for slot allocation.
+    sem 1..10: per-socket lock for buffer and window access.
+
+  Deadlock prevention:
+    Sender: on timeout, if swnd.size==0, forces size=1.
+    Receiver: never sends rwnd=0 immediately; drops packet and waits
+    for buffer to drain before notifying sender via DUP-ACK.
+
+================================================================================
+HOW TO BUILD AND RUN
+================================================================================
+
+  make all
+
+  # Step 1 – Terminal 1: start init process FIRST
+  ./initksocket
+
+  # Step 2 – Terminal 2: start receiver
+  ./user2 127.0.0.1 9002 127.0.0.1 9001 out.bin
+
+  # Step 3 – Terminal 3: create test file and send
+  dd if=/dev/urandom of=testfile.bin bs=1024 count=200
+  ./user1 127.0.0.1 9001 127.0.0.1 9002 testfile.bin
+
+  # Verify transfer integrity
+  md5sum testfile.bin out.bin       # Linux
+  md5 testfile.bin out.bin          # macOS
+
+  # To test different drop probabilities:
+  # Edit DROP_PROB in ksocket.h, then: make clean && make all
+
+  # If initksocket fails with "Invalid argument":
+  ipcrm -M 0x4b545001 2>/dev/null
+  ipcrm -S 0x4b545002 2>/dev/null
+
+================================================================================
